@@ -1,5 +1,7 @@
 name = "rail-search"
 main = "src/index.js"
-compatibility_date = "2026-12-25"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
 [observability]
 enabled = true
