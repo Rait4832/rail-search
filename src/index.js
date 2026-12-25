@@ -74,13 +74,7 @@ function validPublicURL(value) {
       host.startsWith("10.") ||
       host.startsWith("192.168.") ||
       host.startsWith("169.254.") ||
-      host.startsWith("172.16.") ||
-      host.startsWith("172.17.") ||
-      host.startsWith("172.18.") ||
-      host.startsWith("172.19.") ||
-      host.startsWith("172.2") ||
-      host.startsWith("172.30.") ||
-      host.startsWith("172.31.") ||
+      /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host) ||
       host.startsWith("fc") ||
       host.startsWith("fd") ||
       host.startsWith("fe80:")
@@ -178,7 +172,7 @@ function extractLocations(xml) {
   ).filter(Boolean);
 }
 
-async function readSitemap(url) {
+async function readSitemap(url, allowedHostname) {
   if (!validPublicURL(url)) return "";
 
   try {
@@ -193,12 +187,20 @@ async function readSitemap(url) {
 
     if (!response.ok) return "";
 
+    const finalURL = response.url || url;
+
+    if (
+      !validPublicURL(finalURL) ||
+      new URL(finalURL).hostname !== allowedHostname
+    ) return "";
+
     const buffer = await response.arrayBuffer();
 
     if (buffer.byteLength > 5 * 1024 * 1024) return "";
 
     const isGzip =
       url.toLowerCase().endsWith(".gz") ||
+      finalURL.toLowerCase().endsWith(".gz") ||
       (response.headers.get("content-type") || "").includes("gzip");
 
     if (isGzip) {
@@ -215,9 +217,9 @@ async function readSitemap(url) {
   }
 }
 
-async function discoverSitemap(env, seedUrl) {
-  const origin = new URL(seedUrl).origin;
-  const sitemapList = [];
+// Ищем карты сайта в robots.txt.
+async function getSitemapList(origin, hostname) {
+  const list = [];
 
   try {
     const response = await fetch(origin + "/robots.txt", {
@@ -231,70 +233,120 @@ async function discoverSitemap(env, seedUrl) {
       for (const line of text.split(/\r?\n/)) {
         const match = line.match(/^\s*sitemap\s*:\s*(\S+)/i);
 
-        if (match && validPublicURL(match[1])) {
-          if (new URL(match[1]).hostname === new URL(seedUrl).hostname) {
-            sitemapList.push(match[1]);
+        if (!match || !validPublicURL(match[1])) continue;
+
+        try {
+          const sitemap = new URL(match[1]);
+
+          if (sitemap.hostname === hostname) {
+            list.push(sitemap.href);
           }
-        }
+        } catch {}
       }
     }
   } catch {}
 
-  if (!sitemapList.length) {
-    sitemapList.push(origin + "/sitemap.xml");
+  if (!list.length) {
+    list.push(origin + "/sitemap.xml");
+    list.push(origin + "/sitemap_index.xml");
   }
 
-  let totalAdded = 0;
+  return [...new Set(list)];
+}
 
-  for (const sitemapUrl of sitemapList.slice(0, 3)) {
-    const xml = await readSitemap(sitemapUrl);
+// Рекурсивно обходим вложенные карты сайта.
+async function discoverSitemap(env, seedUrl) {
+  const seed = new URL(seedUrl);
+  const hostname = seed.hostname;
+  const origin = seed.origin;
+
+  const sitemapList = await getSitemapList(origin, hostname);
+
+  const sitemapQueue = [...sitemapList];
+  const visitedSitemaps = new Set();
+  const queuedPages = new Set();
+
+  const MAX_SITEMAPS = 10;
+  const MAX_PAGES = 100;
+  const MAX_DEPTH = 3;
+
+  let sitemapCount = 0;
+
+  while (
+    sitemapQueue.length > 0 &&
+    sitemapCount < MAX_SITEMAPS &&
+    queuedPages.size < MAX_PAGES
+  ) {
+    const sitemapUrl = sitemapQueue.shift();
+
+    if (visitedSitemaps.has(sitemapUrl)) continue;
+
+    visitedSitemaps.add(sitemapUrl);
+    sitemapCount++;
+
+    const xml = await readSitemap(sitemapUrl, hostname);
+
     if (!xml) continue;
 
-    let locations = extractLocations(xml);
+    const locations = extractLocations(xml);
 
-    // Если это индекс карт сайта, выбираем русскую карту,
-    // если она есть, иначе первую доступную карту.
+    // Это индекс, содержащий другие Sitemap.
     if (/<sitemapindex\b/i.test(xml)) {
-      const preferred = locations.filter(url =>
-        /\/ru\/sitemap\.xml/i.test(url)
-      );
+      for (const location of locations) {
+        if (sitemapQueue.length >= MAX_SITEMAPS) break;
 
-      const selected = preferred.length
-        ? preferred.slice(0, 1)
-        : locations.slice(0, 1);
+        try {
+          const child = new URL(location);
 
-      for (const child of selected) {
-        const childXml = await readSitemap(child);
-        if (childXml) {
-          locations.push(...extractLocations(childXml));
-        }
+          if (
+            child.hostname === hostname &&
+            validPublicURL(child.href) &&
+            !visitedSitemaps.has(child.href)
+          ) {
+            sitemapQueue.push(child.href);
+          }
+        } catch {}
       }
 
-      locations = locations.filter(url =>
-        !/\/sitemaps\/[^/]+\/sitemap\.xml(?:\.gz)?$/i.test(url)
-      );
+      continue;
     }
 
-    for (const pageUrl of locations) {
-      if (totalAdded >= 50) break;
+    // Это обычная карта с адресами страниц.
+    if (!/<urlset\b/i.test(xml)) continue;
+
+    for (const location of locations) {
+      if (queuedPages.size >= MAX_PAGES) break;
 
       try {
-        const parsed = new URL(pageUrl);
+        const page = new URL(location);
+        page.hash = "";
 
         if (
-          parsed.hostname !== new URL(seedUrl).hostname ||
-          !validPublicURL(pageUrl)
+          page.hostname !== hostname ||
+          !validPublicURL(page.href)
         ) continue;
 
-        await addToQueue(env, parsed.href, seedUrl, 1);
-        totalAdded++;
+        const pageUrl = page.href;
+
+        if (queuedPages.has(pageUrl)) continue;
+
+        queuedPages.add(pageUrl);
+
+        await addToQueue(
+          env,
+          pageUrl,
+          seedUrl,
+          1
+        );
+
       } catch {}
     }
-
-    if (totalAdded >= 50) break;
   }
 
-  return totalAdded;
+  return {
+    pagesFound: queuedPages.size,
+    sitemapsRead: sitemapCount
+  };
 }
 
 function getLinks(html, baseUrl) {
@@ -321,7 +373,7 @@ function getLinks(html, baseUrl) {
         }
       }
     } catch {}
-    
+
     if (links.size >= 30) break;
   }
 
@@ -375,21 +427,36 @@ async function crawlOne(env, item) {
   await savePage(env, finalUrl, title, description, content);
 
   let discovered = 0;
+  let sitemapInfo = null;
 
+  // Только начальная страница запускает поиск Sitemap.
   if (item.depth === 0) {
-    discovered += await discoverSitemap(env, item.seed_url);
+    sitemapInfo = await discoverSitemap(env, item.seed_url);
+    discovered += sitemapInfo.pagesFound;
   }
 
+  // Дополнительно находим ссылки на самой странице.
   if (item.depth < 2) {
     const links = getLinks(html, finalUrl);
 
     for (const link of links) {
-      await addToQueue(env, link, item.seed_url, item.depth + 1);
+      await addToQueue(
+        env,
+        link,
+        item.seed_url,
+        item.depth + 1
+      );
+
       discovered++;
     }
   }
 
-  return { title, url: finalUrl, discovered };
+  return {
+    title,
+    url: finalUrl,
+    discovered,
+    sitemapInfo
+  };
 }
 
 async function processQueue(env, limit = 5) {
