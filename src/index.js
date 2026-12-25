@@ -22,6 +22,7 @@ function cleanHTML(html) {
   return html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
@@ -54,6 +55,445 @@ function getDescription(html) {
   return "";
 }
 
+function validPublicURL(value) {
+  try {
+    const url = new URL(value);
+
+    if (!["http:", "https:"].includes(url.protocol)) return false;
+    if (url.username || url.password) return false;
+
+    const host = url.hostname.toLowerCase();
+
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      host.startsWith("172.16.") ||
+      host.startsWith("172.17.") ||
+      host.startsWith("172.18.") ||
+      host.startsWith("172.19.") ||
+      host.startsWith("172.2") ||
+      host.startsWith("172.30.") ||
+      host.startsWith("172.31.") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80:")
+    ) return false;
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function allowedByRobots(url) {
+  try {
+    const target = new URL(url);
+    const robotsURL = new URL("/robots.txt", target.origin);
+
+    const response = await fetch(robotsURL, {
+      headers: { "User-Agent": "RAILBot/1.0" },
+      signal: AbortSignal.timeout(8000)
+    });
+
+    if (response.status === 404) return true;
+    if (!response.ok) return false;
+
+    const lines = (await response.text()).split(/\r?\n/);
+    let applies = false;
+    let matchedGroup = false;
+
+    for (const line of lines) {
+      const parts = line.split("#")[0].split(":");
+      if (parts.length < 2) continue;
+
+      const field = parts.shift().trim().toLowerCase();
+      const value = parts.join(":").trim();
+
+      if (field === "user-agent") {
+        if (matchedGroup && value !== "") {
+          applies = false;
+        }
+
+        if (value.toLowerCase() === "railbot") {
+          applies = true;
+          matchedGroup = true;
+        } else if (value === "*" && !matchedGroup) {
+          applies = true;
+        }
+      }
+
+      if (applies && field === "disallow" && value) {
+        if (target.pathname.startsWith(value)) return false;
+      }
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function savePage(env, url, title, description, content) {
+  await env.DB.prepare(`
+    INSERT INTO pages (url, title, description, content)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(url) DO UPDATE SET
+      title = excluded.title,
+      description = excluded.description,
+      content = excluded.content
+  `).bind(url, title, description, content).run();
+}
+
+async function addToQueue(env, url, seedUrl, depth) {
+  if (!validPublicURL(url)) return false;
+
+  await env.DB.prepare(`
+    INSERT INTO crawl_queue (url, seed_url, depth, status)
+    VALUES (?, ?, ?, 'pending')
+    ON CONFLICT(url) DO NOTHING
+  `).bind(url, seedUrl, depth).run();
+
+  return true;
+}
+
+function extractLocations(xml) {
+  const matches = xml.match(/<loc>\s*[\s\S]*?<\/loc>/gi) || [];
+
+  return matches.map(item =>
+    item
+      .replace(/<\/?loc>/gi, "")
+      .trim()
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+  ).filter(Boolean);
+}
+
+async function readSitemap(url) {
+  if (!validPublicURL(url)) return "";
+
+  try {
+    const response = await fetch(url, {
+      headers: {
+        "User-Agent": "RAILBot/1.0",
+        "Accept": "application/xml,text/xml,*/*"
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000)
+    });
+
+    if (!response.ok) return "";
+
+    const buffer = await response.arrayBuffer();
+
+    if (buffer.byteLength > 5 * 1024 * 1024) return "";
+
+    const isGzip =
+      url.toLowerCase().endsWith(".gz") ||
+      (response.headers.get("content-type") || "").includes("gzip");
+
+    if (isGzip) {
+      const stream = new Blob([buffer]).stream()
+        .pipeThrough(new DecompressionStream("gzip"));
+
+      return await new Response(stream).text();
+    }
+
+    return new TextDecoder().decode(buffer);
+
+  } catch {
+    return "";
+  }
+}
+
+async function discoverSitemap(env, seedUrl) {
+  const origin = new URL(seedUrl).origin;
+  const sitemapList = [];
+
+  try {
+    const response = await fetch(origin + "/robots.txt", {
+      headers: { "User-Agent": "RAILBot/1.0" },
+      signal: AbortSignal.timeout(8000)
+    });
+
+    if (response.ok) {
+      const text = await response.text();
+
+      for (const line of text.split(/\r?\n/)) {
+        const match = line.match(/^\s*sitemap\s*:\s*(\S+)/i);
+
+        if (match && validPublicURL(match[1])) {
+          if (new URL(match[1]).hostname === new URL(seedUrl).hostname) {
+            sitemapList.push(match[1]);
+          }
+        }
+      }
+    }
+  } catch {}
+
+  if (!sitemapList.length) {
+    sitemapList.push(origin + "/sitemap.xml");
+  }
+
+  let totalAdded = 0;
+
+  for (const sitemapUrl of sitemapList.slice(0, 3)) {
+    const xml = await readSitemap(sitemapUrl);
+    if (!xml) continue;
+
+    let locations = extractLocations(xml);
+
+    // Если это индекс карт сайта, выбираем русскую карту,
+    // если она есть, иначе первую доступную карту.
+    if (/<sitemapindex\b/i.test(xml)) {
+      const preferred = locations.filter(url =>
+        /\/ru\/sitemap\.xml/i.test(url)
+      );
+
+      const selected = preferred.length
+        ? preferred.slice(0, 1)
+        : locations.slice(0, 1);
+
+      for (const child of selected) {
+        const childXml = await readSitemap(child);
+        if (childXml) {
+          locations.push(...extractLocations(childXml));
+        }
+      }
+
+      locations = locations.filter(url =>
+        !/\/sitemaps\/[^/]+\/sitemap\.xml(?:\.gz)?$/i.test(url)
+      );
+    }
+
+    for (const pageUrl of locations) {
+      if (totalAdded >= 50) break;
+
+      try {
+        const parsed = new URL(pageUrl);
+
+        if (
+          parsed.hostname !== new URL(seedUrl).hostname ||
+          !validPublicURL(pageUrl)
+        ) continue;
+
+        await addToQueue(env, parsed.href, seedUrl, 1);
+        totalAdded++;
+      } catch {}
+    }
+
+    if (totalAdded >= 50) break;
+  }
+
+  return totalAdded;
+}
+
+function getLinks(html, baseUrl) {
+  const links = new Set();
+  const matches = html.match(/<a\b[^>]*href=["'][^"']+["'][^>]*>/gi) || [];
+
+  for (const tag of matches) {
+    const match = tag.match(/href=["']([^"']+)["']/i);
+    if (!match) continue;
+
+    try {
+      const url = new URL(match[1], baseUrl);
+
+      if (
+        url.hostname === new URL(baseUrl).hostname &&
+        ["http:", "https:"].includes(url.protocol)
+      ) {
+        url.hash = "";
+
+        if (
+          !/\.(pdf|jpg|jpeg|png|gif|svg|zip|rar|mp4|mp3|webp|css|js)$/i.test(url.pathname)
+        ) {
+          links.add(url.href);
+        }
+      }
+    } catch {}
+    
+    if (links.size >= 30) break;
+  }
+
+  return [...links];
+}
+
+async function crawlOne(env, item) {
+  const url = item.url;
+
+  if (!validPublicURL(url)) {
+    throw new Error("Запрещённый адрес.");
+  }
+
+  if (!(await allowedByRobots(url))) {
+    throw new Error("Обход запрещён правилами robots.txt.");
+  }
+
+  const response = await fetch(url, {
+    headers: {
+      "User-Agent": "RAILBot/1.0",
+      "Accept": "text/html"
+    },
+    redirect: "follow",
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP " + response.status);
+  }
+
+  const finalUrl = response.url || url;
+
+  if (
+    !validPublicURL(finalUrl) ||
+    new URL(finalUrl).hostname !== new URL(url).hostname
+  ) {
+    throw new Error("Недопустимый адрес перенаправления.");
+  }
+
+  const type = response.headers.get("content-type") || "";
+
+  if (!type.includes("text/html")) {
+    throw new Error("Это не HTML-страница.");
+  }
+
+  const html = (await response.text()).slice(0, 500000);
+  const title = getTag(html, "title") || new URL(finalUrl).hostname;
+  const description = getDescription(html);
+  const content = cleanHTML(html);
+
+  await savePage(env, finalUrl, title, description, content);
+
+  let discovered = 0;
+
+  if (item.depth === 0) {
+    discovered += await discoverSitemap(env, item.seed_url);
+  }
+
+  if (item.depth < 2) {
+    const links = getLinks(html, finalUrl);
+
+    for (const link of links) {
+      await addToQueue(env, link, item.seed_url, item.depth + 1);
+      discovered++;
+    }
+  }
+
+  return { title, url: finalUrl, discovered };
+}
+
+async function processQueue(env, limit = 5) {
+  const pending = await env.DB.prepare(`
+    SELECT id, url, seed_url, depth, attempts
+    FROM crawl_queue
+    WHERE status = 'pending'
+    ORDER BY id ASC
+    LIMIT ?
+  `).bind(limit).all();
+
+  let processed = 0;
+
+  for (const item of pending.results || []) {
+    const claim = await env.DB.prepare(`
+      UPDATE crawl_queue
+      SET status = 'processing'
+      WHERE id = ? AND status = 'pending'
+    `).bind(item.id).run();
+
+    if (!claim.meta || claim.meta.changes === 0) continue;
+
+    try {
+      await crawlOne(env, item);
+
+      await env.DB.prepare(`
+        UPDATE crawl_queue
+        SET status = 'done'
+        WHERE id = ?
+      `).bind(item.id).run();
+
+      processed++;
+
+    } catch (error) {
+      const attempts = (item.attempts || 0) + 1;
+
+      await env.DB.prepare(`
+        UPDATE crawl_queue
+        SET status = ?, attempts = ?
+        WHERE id = ?
+      `).bind(
+        attempts >= 3 ? "failed" : "pending",
+        attempts,
+        item.id
+      ).run();
+
+      console.log("RAIL Bot error:", item.url, error.message);
+    }
+  }
+
+  return processed;
+}
+
+async function crawl(request, env) {
+  if (!env.CRAWL_KEY) {
+    return json({
+      error: "Сначала настройте секрет CRAWL_KEY в Cloudflare."
+    }, 503);
+  }
+
+  if (
+    request.headers.get("Authorization") !==
+    "Bearer " + env.CRAWL_KEY
+  ) {
+    return json({ error: "Неверный ключ доступа." }, 401);
+  }
+
+  const body = await request.json().catch(() => ({}));
+
+  let target;
+
+  try {
+    target = new URL(body.url);
+  } catch {
+    return json({ error: "Укажите правильный адрес сайта." }, 400);
+  }
+
+  if (!validPublicURL(target.href)) {
+    return json({ error: "Этот адрес запрещён." }, 400);
+  }
+
+  if (!(await allowedByRobots(target.href))) {
+    return json({
+      error: "Сайт запрещает обход или robots.txt недоступен."
+    }, 403);
+  }
+
+  try {
+    await addToQueue(env, target.href, target.href, 0);
+
+    return json({
+      success: true,
+      message: "Сайт добавлен в очередь RAIL Bot.",
+      url: target.href,
+      note: "Обработка начнётся автоматически по расписанию."
+    });
+
+  } catch (error) {
+    return json({
+      error: "Не удалось добавить сайт: " + error.message
+    }, 500);
+  }
+}
+
 async function searchPages(env, query) {
   const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
 
@@ -82,144 +522,6 @@ async function searchPages(env, query) {
   return result.results || [];
 }
 
-async function allowedByRobots(url) {
-  try {
-    const robotsURL = new URL("/robots.txt", url);
-
-    const response = await fetch(robotsURL, {
-      headers: { "User-Agent": "RAILBot/1.0" },
-      signal: AbortSignal.timeout(8000)
-    });
-
-    if (!response.ok) return true;
-
-    const robotsText = await response.text();
-    let applies = false;
-
-    for (const line of robotsText.split(/\r?\n/)) {
-      const parts = line.split("#")[0].split(":");
-      if (parts.length < 2) continue;
-
-      const field = parts.shift().trim().toLowerCase();
-      const value = parts.join(":").trim();
-
-      if (field === "user-agent") {
-        applies =
-          value === "*" ||
-          value.toLowerCase() === "railbot";
-      }
-
-      if (applies && field === "disallow" && value) {
-        const path = new URL(url).pathname;
-        if (path.startsWith(value)) return false;
-      }
-    }
-
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function crawl(request, env) {
-  if (!env.CRAWL_KEY) {
-    return json({
-      error: "Сначала настройте секрет CRAWL_KEY в Cloudflare."
-    }, 503);
-  }
-
-  if (
-    request.headers.get("Authorization") !==
-    "Bearer " + env.CRAWL_KEY
-  ) {
-    return json({ error: "Неверный ключ доступа." }, 401);
-  }
-
-  const body = await request.json().catch(() => ({}));
-  let target;
-
-  try {
-    target = new URL(body.url);
-  } catch {
-    return json({ error: "Укажите правильный адрес сайта." }, 400);
-  }
-
-  if (!["http:", "https:"].includes(target.protocol)) {
-    return json({
-      error: "Разрешены только HTTP и HTTPS."
-    }, 400);
-  }
-
-  if (
-    target.hostname === "localhost" ||
-    target.hostname.endsWith(".localhost") ||
-    target.hostname.endsWith(".local") ||
-    /^127\.|^10\.|^192\.168\.|^169\.254\./.test(target.hostname)
-  ) {
-    return json({ error: "Этот адрес запрещён." }, 400);
-  }
-
-  if (!(await allowedByRobots(target.href))) {
-    return json({
-      error: "Сайт запрещает обход или robots.txt недоступен."
-    }, 403);
-  }
-
-  try {
-    const response = await fetch(target.href, {
-      headers: {
-        "User-Agent": "RAILBot/1.0",
-        "Accept": "text/html"
-      },
-      redirect: "follow",
-      signal: AbortSignal.timeout(12000)
-    });
-
-    if (!response.ok) {
-      return json({
-        error: "Сайт ответил с ошибкой: " + response.status
-      }, 400);
-    }
-
-    const type = response.headers.get("content-type") || "";
-
-    if (!type.includes("text/html")) {
-      return json({ error: "Это не HTML-страница." }, 400);
-    }
-
-    const html = (await response.text()).slice(0, 500000);
-    const title = getTag(html, "title") || target.hostname;
-    const description = getDescription(html);
-    const content = cleanHTML(html);
-
-    await env.DB.prepare(`
-      INSERT INTO pages (url, title, description, content)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(url) DO UPDATE SET
-        title = excluded.title,
-        description = excluded.description,
-        content = excluded.content
-    `).bind(
-      target.href,
-      title,
-      description,
-      content
-    ).run();
-
-    return json({
-      success: true,
-      message: "Страница добавлена в RAIL Search!",
-      title,
-      url: target.href
-    });
-
-  } catch (error) {
-    return json({
-      error: "Не удалось загрузить сайт: " + error.message
-    }, 500);
-  }
-}
-
 function adminHTML() {
   return `<!DOCTYPE html>
 <html lang="ru">
@@ -230,50 +532,29 @@ function adminHTML() {
 <style>
 *{box-sizing:border-box}
 body{
-  margin:0;
-  padding:25px 16px;
-  background:#f5f7fb;
-  color:#202124;
-  font-family:Arial,sans-serif
+  margin:0;padding:25px 16px;background:#f5f7fb;
+  color:#202124;font-family:Arial,sans-serif
 }
 main{
-  max-width:550px;
-  margin:45px auto;
-  background:white;
-  padding:25px;
-  border-radius:20px;
+  max-width:550px;margin:45px auto;background:white;
+  padding:25px;border-radius:20px;
   box-shadow:0 4px 20px #0000000c
 }
 h1{text-align:center;color:#f07824}
 h1 span{color:#287bd8}
 p{line-height:1.5;color:#666}
 input{
-  display:block;
-  width:100%;
-  padding:15px;
-  margin:13px 0;
-  border:1px solid #ddd;
-  border-radius:12px;
-  font-size:16px
+  display:block;width:100%;padding:15px;margin:13px 0;
+  border:1px solid #ddd;border-radius:12px;font-size:16px
 }
 button{
-  width:100%;
-  padding:15px;
-  border:0;
-  border-radius:12px;
-  background:#f07824;
-  color:white;
-  font-size:16px;
-  font-weight:bold
+  width:100%;padding:15px;border:0;border-radius:12px;
+  background:#f07824;color:white;font-size:16px;font-weight:bold
 }
 button:disabled{opacity:.6}
 #result{
-  margin-top:18px;
-  padding:14px;
-  border-radius:12px;
-  background:#f1f5fa;
-  overflow-wrap:anywhere;
-  white-space:pre-wrap
+  margin-top:18px;padding:14px;border-radius:12px;
+  background:#f1f5fa;overflow-wrap:anywhere;white-space:pre-wrap
 }
 a{color:#287bd8;text-decoration:none}
 </style>
@@ -281,22 +562,15 @@ a{color:#287bd8;text-decoration:none}
 <body>
 <main>
 <h1>RAIL <span>Bot</span></h1>
-<p>Панель управления роботом RAIL. Добавляй общедоступные страницы в поисковый индекс.</p>
+<p>Добавляй общедоступные сайты в поисковый индекс RAIL.</p>
+<p>Бот автоматически ищет страницы через Sitemap и ссылки.</p>
 
 <form id="crawlForm">
-<input
-  id="siteUrl"
-  type="url"
-  placeholder="https://example.com/"
-  required
->
-<input
-  id="secret"
-  type="password"
-  placeholder="Секретный ключ CRAWL_KEY"
-  autocomplete="off"
-  required
->
+<input id="siteUrl" type="url"
+placeholder="https://example.com/" required>
+<input id="secret" type="password"
+placeholder="Секретный ключ CRAWL_KEY"
+autocomplete="off" required>
 <button id="submitButton" type="submit">
 Добавить сайт в индекс
 </button>
@@ -318,7 +592,7 @@ form.addEventListener("submit", async function(event) {
   const secret = document.getElementById("secret").value;
 
   button.disabled = true;
-  result.textContent = "RAIL Bot загружает страницу...";
+  result.textContent = "Добавляем сайт в очередь...";
 
   try {
     const response = await fetch("/api/crawl", {
@@ -331,12 +605,10 @@ form.addEventListener("submit", async function(event) {
     });
 
     const data = await response.json();
-
     result.textContent = JSON.stringify(data, null, 2);
 
   } catch (error) {
-    result.textContent =
-      "Ошибка соединения: " + error.message;
+    result.textContent = "Ошибка: " + error.message;
   } finally {
     button.disabled = false;
   }
@@ -365,14 +637,26 @@ function pageHTML(query = "", results = null) {
 <title>RAIL Search</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#f5f7fb;color:#202124;font-family:Arial,sans-serif;padding:35px 18px}
+body{
+  margin:0;background:#f5f7fb;color:#202124;
+  font-family:Arial,sans-serif;padding:35px 18px
+}
 main{max-width:720px;margin:70px auto}
 h1{text-align:center;font-size:48px;color:#f07824}
 h1 span{color:#287bd8}
 form{display:flex;gap:8px;margin:30px 0}
-input{flex:1;min-width:0;padding:16px;border:1px solid #ddd;border-radius:25px;font-size:16px}
-button{border:0;border-radius:25px;background:#f07824;color:white;padding:0 23px;font-size:16px}
-article{background:white;padding:18px;margin:15px 0;border-radius:14px;box-shadow:0 2px 8px #0000000c}
+input{
+  flex:1;min-width:0;padding:16px;
+  border:1px solid #ddd;border-radius:25px;font-size:16px
+}
+button{
+  border:0;border-radius:25px;background:#f07824;
+  color:white;padding:0 23px;font-size:16px
+}
+article{
+  background:white;padding:18px;margin:15px 0;
+  border-radius:14px;box-shadow:0 2px 8px #0000000c
+}
 article a{color:#287bd8;font-size:19px;text-decoration:none}
 article p{line-height:1.5}
 small{color:#16834a;overflow-wrap:anywhere}
@@ -384,7 +668,8 @@ footer a{color:#287bd8;text-decoration:none}
 <main>
 <h1>RAIL <span>Search</span></h1>
 <form action="/search" method="GET">
-<input name="q" placeholder="Что ищем?" value="${escapeHTML(query)}" required>
+<input name="q" placeholder="Что ищем?"
+value="${escapeHTML(query)}" required>
 <button type="submit">Найти</button>
 </form>
 ${content}
@@ -452,5 +737,9 @@ export default {
         error: "Ошибка RAIL Search: " + error.message
       }, 500);
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(processQueue(env, 5));
   }
 };
