@@ -10,3 +10,5 @@ database_id = "0e0e816e-090c-4402-91bd-3acb900027e6"
 
 [observability]
 enabled = true
+[triggers]
+crons = ["*/5 * * * *"]
