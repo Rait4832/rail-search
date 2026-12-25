@@ -217,7 +217,6 @@ async function readSitemap(url, allowedHostname) {
   }
 }
 
-// Ищем карты сайта в robots.txt.
 async function getSitemapList(origin, hostname) {
   const list = [];
 
@@ -254,7 +253,6 @@ async function getSitemapList(origin, hostname) {
   return [...new Set(list)];
 }
 
-// Рекурсивно обходим вложенные карты сайта.
 async function discoverSitemap(env, seedUrl) {
   const seed = new URL(seedUrl);
   const hostname = seed.hostname;
@@ -268,7 +266,6 @@ async function discoverSitemap(env, seedUrl) {
 
   const MAX_SITEMAPS = 10;
   const MAX_PAGES = 100;
-  const MAX_DEPTH = 3;
 
   let sitemapCount = 0;
 
@@ -290,7 +287,6 @@ async function discoverSitemap(env, seedUrl) {
 
     const locations = extractLocations(xml);
 
-    // Это индекс, содержащий другие Sitemap.
     if (/<sitemapindex\b/i.test(xml)) {
       for (const location of locations) {
         if (sitemapQueue.length >= MAX_SITEMAPS) break;
@@ -311,7 +307,6 @@ async function discoverSitemap(env, seedUrl) {
       continue;
     }
 
-    // Это обычная карта с адресами страниц.
     if (!/<urlset\b/i.test(xml)) continue;
 
     for (const location of locations) {
@@ -332,12 +327,7 @@ async function discoverSitemap(env, seedUrl) {
 
         queuedPages.add(pageUrl);
 
-        await addToQueue(
-          env,
-          pageUrl,
-          seedUrl,
-          1
-        );
+        await addToQueue(env, pageUrl, seedUrl, 1);
 
       } catch {}
     }
@@ -429,24 +419,16 @@ async function crawlOne(env, item) {
   let discovered = 0;
   let sitemapInfo = null;
 
-  // Только начальная страница запускает поиск Sitemap.
   if (item.depth === 0) {
     sitemapInfo = await discoverSitemap(env, item.seed_url);
     discovered += sitemapInfo.pagesFound;
   }
 
-  // Дополнительно находим ссылки на самой странице.
   if (item.depth < 2) {
     const links = getLinks(html, finalUrl);
 
     for (const link of links) {
-      await addToQueue(
-        env,
-        link,
-        item.seed_url,
-        item.depth + 1
-      );
-
+      await addToQueue(env, link, item.seed_url, item.depth + 1);
       discovered++;
     }
   }
@@ -561,8 +543,13 @@ async function crawl(request, env) {
   }
 }
 
+// RAIL RANK — собственный алгоритм ранжирования.
 async function searchPages(env, query) {
-  const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const normalizedQuery = query.toLowerCase().trim();
+
+  const words = [...new Set(
+    normalizedQuery.split(/\s+/).filter(Boolean)
+  )];
 
   if (!words.length) return [];
 
@@ -578,15 +565,50 @@ async function searchPages(env, query) {
   }
 
   const sql = `
-    SELECT id, url, title, description
+    SELECT id, url, title, description, content
     FROM pages
     WHERE ${conditions.join(" AND ")}
-    ORDER BY id DESC
-    LIMIT 30
+    LIMIT 100
   `;
 
-  const result = await env.DB.prepare(sql).bind(...values).all();
-  return result.results || [];
+  const result = await env.DB.prepare(sql)
+    .bind(...values)
+    .all();
+
+  const ranked = (result.results || []).map(page => {
+    const title = (page.title || "").toLowerCase();
+    const description = (page.description || "").toLowerCase();
+    const content = (page.content || "").toLowerCase();
+
+    let score = 0;
+
+    if (title === normalizedQuery) score += 1000;
+    if (title.includes(normalizedQuery)) score += 300;
+    if (description.includes(normalizedQuery)) score += 100;
+    if (content.includes(normalizedQuery)) score += 30;
+
+    for (const word of words) {
+      if (title.includes(word)) score += 50;
+      if (description.includes(word)) score += 20;
+      if (content.includes(word)) score += 3;
+    }
+
+    if (title.startsWith(normalizedQuery)) score += 150;
+
+    return {
+      id: page.id,
+      url: page.url,
+      title: page.title,
+      description: page.description,
+      score
+    };
+  });
+
+  ranked.sort((a, b) =>
+    b.score - a.score || b.id - a.id
+  );
+
+  return ranked.map(({ score, ...page }) => page);
 }
 
 function adminHTML() {
